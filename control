@@ -1,8 +1,8 @@
 Package: com.tihonbest.duoglass
 Name: DuoGlass
-Version: 0.1.0
+Version: 0.2.0
 Architecture: iphoneos-arm64
-Description: A configurable frosted-glass transition prototype for SpringBoard app launches.
+Description: Gyroscope-driven frosted-glass fold illusion for SpringBoard.
 Maintainer: Tihonbest
 Author: Tihonbest
 Section: Tweaks
