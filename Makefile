@@ -8,6 +8,5 @@ TWEAK_NAME := DuoGlass
 DuoGlass_FILES := Tweak.x
 DuoGlass_CFLAGS := -fobjc-arc -Wall -Wextra
 DuoGlass_FRAMEWORKS := UIKit QuartzCore
-DuoGlass_PRIVATE_FRAMEWORKS := SpringBoard
 
 include $(THEOS_MAKE_PATH)/tweak.mk
