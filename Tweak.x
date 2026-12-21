@@ -1,161 +1,108 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import "MotionEngine.h"
+#import "FoldRenderer.h"
 
-static NSString * const kDuoGlassLogPrefix = @"[DuoGlass]";
-static UIVisualEffectView *gDuoGlassOverlay = nil;
-static BOOL gDuoGlassEnabled = YES;
+static DGMotionEngine *gMotion = nil;
+static DGFoldRenderer *gRenderer = nil;
+static UIWindow *gHostWindow = nil;
+static BOOL gOverlayVisible = NO;
+static CFTimeInterval gLastCapture = 0;
 
-static const NSTimeInterval kDuoGlassFadeInDuration = 0.10;
-static const NSTimeInterval kDuoGlassHoldDuration = 0.08;
-static const NSTimeInterval kDuoGlassFadeOutDuration = 0.24;
-static const CGFloat kDuoGlassPeakAlpha = 0.92;
-
-@interface SBMainWorkspace : NSObject
-- (void)executeTransitionRequest:(id)request;
-@end
-
-@interface SBMainWorkspaceTransitionRequest : NSObject
-- (void)setEventLabel:(NSString *)label;
-@end
-
-static UIWindow *DuoGlassSpringBoardWindow(void) {
-    UIApplication *application = [UIApplication sharedApplication];
-
-    UIWindow *keyWindow = application.keyWindow;
-    if (keyWindow && !keyWindow.hidden && keyWindow.alpha > 0.01) {
-        return keyWindow;
-    }
-
-    UIWindow *candidate = nil;
-    for (UIWindow *window in application.windows) {
-        if (window.hidden || window.alpha <= 0.01 || window.bounds.size.width < 1.0) {
-            continue;
-        }
-        if (!candidate || window.windowLevel >= candidate.windowLevel) {
-            candidate = window;
-        }
-    }
-    return candidate;
+static UIImage *DGCaptureWindow(UIWindow *window) {
+    if (!window || window.bounds.size.width < 1 || window.bounds.size.height < 1) return nil;
+    UIGraphicsBeginImageContextWithOptions(window.bounds.size, YES, UIScreen.mainScreen.scale);
+    BOOL captured=[window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+    UIImage *image=UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return captured ? image : nil;
 }
 
-static void DuoGlassRemoveOverlay(UIVisualEffectView *overlay) {
-    if (!overlay) return;
-
-    [overlay.layer removeAllAnimations];
-    [overlay removeFromSuperview];
-
-    if (gDuoGlassOverlay == overlay) {
-        gDuoGlassOverlay = nil;
+static void DGSetOverlayVisible(BOOL visible) {
+    if (!gRenderer || !gHostWindow) return;
+    if (visible && !gOverlayVisible) {
+        gRenderer.view.frame=gHostWindow.bounds;
+        [gHostWindow addSubview:gRenderer.view];
+        gOverlayVisible=YES;
+    } else if (!visible && gOverlayVisible) {
+        [gRenderer.view removeFromSuperview];
+        gOverlayVisible=NO;
     }
 }
 
-static void DuoGlassPresentOverlay(void) {
-    if (!gDuoGlassEnabled) return;
+static void DGHandleMotionAngle(CGFloat angle) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ DGHandleMotionAngle(angle); });
+        return;
+    }
+    if (!gHostWindow || !gRenderer) return;
 
-    UIWindow *window = DuoGlassSpringBoardWindow();
-    if (!window) {
-        NSLog(@"%@ No visible SpringBoard window; transition effect skipped.", kDuoGlassLogPrefix);
+    if (fabs(angle) < 1.0) {
+        DGSetOverlayVisible(NO);
+        CFTimeInterval now=CACurrentMediaTime();
+        if (now-gLastCapture > 0.45) {
+            UIImage *snapshot=DGCaptureWindow(gHostWindow);
+            if (snapshot) [gRenderer updateSnapshot:snapshot];
+            gLastCapture=now;
+        }
         return;
     }
 
-    if (gDuoGlassOverlay) {
-        DuoGlassRemoveOverlay(gDuoGlassOverlay);
+    if (!gRenderer.texture) {
+        UIImage *snapshot=DGCaptureWindow(gHostWindow);
+        if (snapshot) [gRenderer updateSnapshot:snapshot];
     }
-
-    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
-    UIVisualEffectView *overlay = [[UIVisualEffectView alloc] initWithEffect:blur];
-    overlay.frame = window.bounds;
-    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    overlay.alpha = 0.0;
-    overlay.userInteractionEnabled = NO;
-    overlay.accessibilityElementsHidden = YES;
-    overlay.tag = 0xD060;
-
-    gDuoGlassOverlay = overlay;
-    [window addSubview:overlay];
-
-    [UIView animateWithDuration:kDuoGlassFadeInDuration
-                          delay:0.0
-                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{
-        overlay.alpha = kDuoGlassPeakAlpha;
-    } completion:^(BOOL finished) {
-        if (gDuoGlassOverlay != overlay) return;
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(kDuoGlassHoldDuration * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (gDuoGlassOverlay != overlay) return;
-
-            [UIView animateWithDuration:kDuoGlassFadeOutDuration
-                                  delay:0.0
-                                options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
-                             animations:^{
-                overlay.alpha = 0.0;
-            } completion:^(BOOL fadeFinished) {
-                DuoGlassRemoveOverlay(overlay);
-            }];
-        });
-    }];
+    gRenderer.angleDegrees=angle;
+    DGSetOverlayVisible(YES);
 }
 
-static void DuoGlassPresentBeforeTransition(void) {
-    // executeTransitionRequest is expected to be called on SpringBoard's main
-    // thread. Run synchronously there so the view is installed before %orig
-    // starts the workspace transition; dispatch only as a defensive fallback.
-    if (NSThread.isMainThread) {
-        DuoGlassPresentOverlay();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            DuoGlassPresentOverlay();
-        });
-    }
-}
-
-%group DuoGlassWorkspaceHooks
-%hook SBMainWorkspace
-- (void)executeTransitionRequest:(id)request {
-    DuoGlassPresentBeforeTransition();
-    %orig;
-}
-%end
-%end
-
-%group DuoGlassRequestHooks
-%hook SBMainWorkspaceTransitionRequest
-- (void)setEventLabel:(NSString *)label {
-    if ([label isKindOfClass:[NSString class]]) {
-        if ([label containsString:@"ActivateApplication"] ||
-            [label containsString:@"LaunchApplication"] ||
-            [label containsString:@"OpenApplication"]) {
-            NSLog(@"%@ app-open transition: %@", kDuoGlassLogPrefix, label);
-        } else if ([label containsString:@"DeactivateApplication"] ||
-                   [label containsString:@"DismissSwitcher"] ||
-                   [label containsString:@"Home"]) {
-            NSLog(@"%@ app-close transition: %@", kDuoGlassLogPrefix, label);
+static void DGInstall(void) {
+    if (gMotion) return;
+    UIApplication *app=UIApplication.sharedApplication;
+    UIWindow *window=app.keyWindow;
+    if (!window) {
+        for (UIWindow *candidate in app.windows) {
+            if (!candidate.hidden && candidate.alpha>0.01) { window=candidate; break; }
         }
     }
-    %orig;
+    if (!window) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.75*NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ DGInstall(); });
+        return;
+    }
+
+    gHostWindow=window;
+    gRenderer=[[DGFoldRenderer alloc] initWithFrame:window.bounds];
+    if (!gRenderer) {
+        NSLog(@"[DuoGlass] Metal renderer unavailable; stopping initialization.");
+        return;
+    }
+    UIImage *initial=DGCaptureWindow(window);
+    if (initial) [gRenderer updateSnapshot:initial];
+
+    gMotion=[DGMotionEngine new];
+    gMotion.angleHandler=^(CGFloat angle){ DGHandleMotionAngle(angle); };
+    if (!gMotion.available) {
+        NSLog(@"[DuoGlass] Core Motion device motion is unavailable.");
+        gMotion=nil;
+        return;
+    }
+    [gMotion start];
+    NSLog(@"[DuoGlass] Motion-driven fold prototype active in SpringBoard.");
 }
-%end
-%end
 
 %ctor {
     @autoreleasepool {
-        if (NSClassFromString(@"SBMainWorkspace")) {
-            %init(DuoGlassWorkspaceHooks);
-            NSLog(@"%@ workspace hook installed.", kDuoGlassLogPrefix);
-        } else {
-            NSLog(@"%@ SBMainWorkspace is unavailable; workspace hook skipped.", kDuoGlassLogPrefix);
+        if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.springboard"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                                    object:nil
+                                                                     queue:NSOperationQueue.mainQueue
+                                                                usingBlock:^(__unused NSNotification *note) {
+                    if (!gMotion) DGInstall();
+                }];
+                DGInstall();
+            });
         }
-
-        if (NSClassFromString(@"SBMainWorkspaceTransitionRequest")) {
-            %init(DuoGlassRequestHooks);
-        } else {
-            NSLog(@"%@ transition-request class unavailable; diagnostic hook skipped.", kDuoGlassLogPrefix);
-        }
-
-        NSLog(@"%@ loaded on iOS %@.", kDuoGlassLogPrefix,
-              [[UIDevice currentDevice] systemVersion]);
     }
 }
