@@ -40,7 +40,7 @@ static CGFloat DGGWrapDegrees(CGFloat value) {
         CGFloat roll = atan2(gx, gz) * 180.0 / M_PI;
         if (!self.hasPrevious) {
             self.previousRoll = roll;
-            self.unwrappedRoll = roll;
+            self.unwrappedRoll = 0.0;
             self.hasPrevious = YES;
             return;
         }
