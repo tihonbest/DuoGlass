@@ -1,14 +1,10 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
-#import <objc/runtime.h>
 
 static NSString * const kDuoGlassLogPrefix = @"[DuoGlass]";
 static UIVisualEffectView *gDuoGlassOverlay = nil;
-static BOOL gDuoGlassTransitionInProgress = NO;
 static BOOL gDuoGlassEnabled = YES;
 
-// Prototype tuning. These are intentionally conservative for the first
-// device build; the final timing must be tuned on real iOS 15 hardware.
 static const NSTimeInterval kDuoGlassFadeInDuration = 0.10;
 static const NSTimeInterval kDuoGlassHoldDuration = 0.08;
 static const NSTimeInterval kDuoGlassFadeOutDuration = 0.24;
@@ -25,8 +21,6 @@ static const CGFloat kDuoGlassPeakAlpha = 0.92;
 static UIWindow *DuoGlassSpringBoardWindow(void) {
     UIApplication *application = [UIApplication sharedApplication];
 
-    // iOS 15 still exposes windows on UIApplication. Prefer the key window,
-    // then fall back to the highest-level visible SpringBoard window.
     UIWindow *keyWindow = application.keyWindow;
     if (keyWindow && !keyWindow.hidden && keyWindow.alpha > 0.01) {
         return keyWindow;
@@ -44,33 +38,28 @@ static UIWindow *DuoGlassSpringBoardWindow(void) {
     return candidate;
 }
 
-static void DuoGlassRemoveOverlay(void) {
-    if (!gDuoGlassOverlay) {
-        gDuoGlassTransitionInProgress = NO;
-        return;
-    }
+static void DuoGlassRemoveOverlay(UIVisualEffectView *overlay) {
+    if (!overlay) return;
 
-    [gDuoGlassOverlay.layer removeAllAnimations];
-    [gDuoGlassOverlay removeFromSuperview];
-    gDuoGlassOverlay = nil;
-    gDuoGlassTransitionInProgress = NO;
+    [overlay.layer removeAllAnimations];
+    [overlay removeFromSuperview];
+
+    if (gDuoGlassOverlay == overlay) {
+        gDuoGlassOverlay = nil;
+    }
 }
 
 static void DuoGlassPresentOverlay(void) {
-    if (!gDuoGlassEnabled || !NSThread.isMainThread) {
-        return;
-    }
+    if (!gDuoGlassEnabled) return;
 
     UIWindow *window = DuoGlassSpringBoardWindow();
     if (!window) {
-        NSLog(@"%@ No suitable SpringBoard window; skipping transition overlay.", kDuoGlassLogPrefix);
+        NSLog(@"%@ No visible SpringBoard window; transition effect skipped.", kDuoGlassLogPrefix);
         return;
     }
 
-    // A rapid second transition should replace the previous effect rather
-    // than stacking blur views.
     if (gDuoGlassOverlay) {
-        DuoGlassRemoveOverlay();
+        DuoGlassRemoveOverlay(gDuoGlassOverlay);
     }
 
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
@@ -83,7 +72,6 @@ static void DuoGlassPresentOverlay(void) {
     overlay.tag = 0xD060;
 
     gDuoGlassOverlay = overlay;
-    gDuoGlassTransitionInProgress = YES;
     [window addSubview:overlay];
 
     [UIView animateWithDuration:kDuoGlassFadeInDuration
@@ -92,16 +80,12 @@ static void DuoGlassPresentOverlay(void) {
                      animations:^{
         overlay.alpha = kDuoGlassPeakAlpha;
     } completion:^(BOOL finished) {
-        if (gDuoGlassOverlay != overlay) {
-            return;
-        }
+        if (gDuoGlassOverlay != overlay) return;
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(kDuoGlassHoldDuration * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            if (gDuoGlassOverlay != overlay) {
-                return;
-            }
+            if (gDuoGlassOverlay != overlay) return;
 
             [UIView animateWithDuration:kDuoGlassFadeOutDuration
                                   delay:0.0
@@ -109,61 +93,69 @@ static void DuoGlassPresentOverlay(void) {
                              animations:^{
                 overlay.alpha = 0.0;
             } completion:^(BOOL fadeFinished) {
-                if (gDuoGlassOverlay == overlay) {
-                    DuoGlassRemoveOverlay();
-                }
+                DuoGlassRemoveOverlay(overlay);
             }];
         });
     }];
 }
 
-static void DuoGlassScheduleOverlay(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+static void DuoGlassPresentBeforeTransition(void) {
+    // executeTransitionRequest is expected to be called on SpringBoard's main
+    // thread. Run synchronously there so the view is installed before %orig
+    // starts the workspace transition; dispatch only as a defensive fallback.
+    if (NSThread.isMainThread) {
         DuoGlassPresentOverlay();
-    });
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DuoGlassPresentOverlay();
+        });
+    }
 }
 
-%group DuoGlassTransitionHooks
+%group DuoGlassWorkspaceHooks
+%hook SBMainWorkspace
+- (void)executeTransitionRequest:(id)request {
+    DuoGlassPresentBeforeTransition();
+    %orig;
+}
+%end
+%end
 
+%group DuoGlassRequestHooks
 %hook SBMainWorkspaceTransitionRequest
 - (void)setEventLabel:(NSString *)label {
     if ([label isKindOfClass:[NSString class]]) {
-        // Keep this state only for diagnostics/future direction-specific tuning.
         if ([label containsString:@"ActivateApplication"] ||
-            [label containsString:@"LaunchApplication"]) {
-            NSLog(@"%@ app activation transition detected", kDuoGlassLogPrefix);
+            [label containsString:@"LaunchApplication"] ||
+            [label containsString:@"OpenApplication"]) {
+            NSLog(@"%@ app-open transition: %@", kDuoGlassLogPrefix, label);
         } else if ([label containsString:@"DeactivateApplication"] ||
+                   [label containsString:@"DismissSwitcher"] ||
                    [label containsString:@"Home"]) {
-            NSLog(@"%@ app deactivation transition detected", kDuoGlassLogPrefix);
+            NSLog(@"%@ app-close transition: %@", kDuoGlassLogPrefix, label);
         }
     }
     %orig;
 }
 %end
-
-%hook SBMainWorkspace
-- (void)executeTransitionRequest:(id)request {
-    // Schedule before the original transition begins. On iOS 15 the overlay
-    // may only be visible during the SpringBoard-owned portion of the morph;
-    // this hook is a prototype integration point, not a guarantee of full
-    // cross-process coverage.
-    DuoGlassScheduleOverlay();
-    %orig;
-}
-%end
-
 %end
 
 %ctor {
     @autoreleasepool {
-        if (NSClassFromString(@"SBMainWorkspace") &&
-            NSClassFromString(@"SBMainWorkspaceTransitionRequest")) {
-            %init(DuoGlassTransitionHooks);
-            NSLog(@"%@ loaded (iOS %@)", kDuoGlassLogPrefix,
-                  [[UIDevice currentDevice] systemVersion]);
+        if (NSClassFromString(@"SBMainWorkspace")) {
+            %init(DuoGlassWorkspaceHooks);
+            NSLog(@"%@ workspace hook installed.", kDuoGlassLogPrefix);
         } else {
-            NSLog(@"%@ required SpringBoard classes were not found; hooks not installed.",
-                  kDuoGlassLogPrefix);
+            NSLog(@"%@ SBMainWorkspace is unavailable; workspace hook skipped.", kDuoGlassLogPrefix);
         }
+
+        if (NSClassFromString(@"SBMainWorkspaceTransitionRequest")) {
+            %init(DuoGlassRequestHooks);
+        } else {
+            NSLog(@"%@ transition-request class unavailable; diagnostic hook skipped.", kDuoGlassLogPrefix);
+        }
+
+        NSLog(@"%@ loaded on iOS %@.", kDuoGlassLogPrefix,
+              [[UIDevice currentDevice] systemVersion]);
     }
 }
