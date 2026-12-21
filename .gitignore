@@ -1,0 +1,6 @@
+.theos/
+.packages/
+packages/
+.deb/
+*.deb
+.DS_Store
